@@ -4,6 +4,9 @@ import sqlite3
 import logging
 from flask import Flask, request, jsonify
 
+# ============================================================
+# CẤU HÌNH
+# ============================================================
 app = Flask(__name__)
 logging.basicConfig(level=logging.INFO)
 log = app.logger
@@ -12,9 +15,13 @@ BOT_TOKEN = os.environ.get("ZALO_BOT_TOKEN", "")
 ADMIN_USER_IDS = set(
     x.strip() for x in os.environ.get("ADMIN_USER_IDS", "").split(",") if x.strip()
 )
-WEBHOOK_SECRET = os.environ.get("ZALO_WEBHOOK_SECRET", "")
+WEBHOOK_SECRET = os.environ.get("ZALO_WEBHOOK_SECRET", "")  # optional nhưng khuyên dùng
 
+# Base URL của Zalo Bot API. Các SDK cộng đồng hiện dùng bot-api.zaloplatforms.com,
+# một số tài liệu cũ dùng bot-api.zapps.me. Nếu gửi tin không thành công, hãy đổi
+# biến môi trường ZALO_API_BASE sang giá trị còn lại để thử.
 ZALO_API_BASE = os.environ.get("ZALO_API_BASE", "https://bot-api.zaloplatforms.com")
+
 DB_PATH = os.environ.get("DB_PATH", "jobs.db")
 
 try:
@@ -23,6 +30,9 @@ except ImportError:
     requests = None
 
 
+# ============================================================
+# DATABASE (SQLite)
+# ============================================================
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -35,7 +45,7 @@ def init_db():
         """
         CREATE TABLE IF NOT EXISTS rounds (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            status TEXT NOT NULL DEFAULT 'open'
+            status TEXT NOT NULL DEFAULT 'open'  -- 'open' hoặc 'closed'
         )
         """
     )
@@ -55,7 +65,10 @@ def init_db():
 
 
 def get_current_round(conn):
-    return conn.execute("SELECT * FROM rounds ORDER BY id DESC LIMIT 1").fetchone()
+    row = conn.execute(
+        "SELECT * FROM rounds ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return row
 
 
 def start_new_round(conn):
@@ -96,12 +109,16 @@ def add_job(conn, round_id, user_id, user_name, amount):
 
 
 def list_jobs(conn, round_id):
-    return conn.execute(
+    rows = conn.execute(
         "SELECT user_name, total FROM jobs WHERE round_id=? ORDER BY total DESC",
         (round_id,),
     ).fetchall()
+    return rows
 
 
+# ============================================================
+# GỬI TIN NHẮN QUA ZALO BOT API
+# ============================================================
 def send_message(chat_id, text):
     if not BOT_TOKEN:
         log.warning("Chưa cấu hình ZALO_BOT_TOKEN, không thể gửi tin nhắn.")
@@ -119,10 +136,16 @@ def send_message(chat_id, text):
         log.error("Lỗi khi gọi Zalo API: %s", e)
 
 
+# ============================================================
+# TRÍCH XUẤT DỮ LIỆU TỪ WEBHOOK
+# ============================================================
 def extract_message(payload):
     """
-    Cấu trúc JSON CHƯA xác nhận 100% từ tài liệu chính thức. Hàm này thử nhiều
-    dạng cấu trúc phổ biến. Luôn kèm log RAW WEBHOOK PAYLOAD để đối chiếu.
+    Cấu trúc JSON chính xác của Zalo Bot Platform CHƯA được xác nhận 100% từ tài
+    liệu chính thức (xem README - mục CẢNH BÁO QUAN TRỌNG). Hàm này thử nhiều
+    dạng cấu trúc phổ biến (dựa trên các SDK cộng đồng và cấu trúc kiểu Telegram
+    Bot API mà Zalo Bot Platform mô phỏng theo). Nếu bot của bạn không hoạt động,
+    hãy xem log Render để thấy JSON thật, rồi chỉnh sửa hàm này cho khớp.
     """
     msg = payload.get("message") or payload.get("result", {}).get("message") if isinstance(payload.get("result"), dict) else payload.get("message")
     if msg is None:
@@ -155,15 +178,42 @@ def extract_message(payload):
     }
 
 
-def strip_mention(text):
-    """Cắt bỏ (các) '@TênBot ' ở đầu tin nhắn trước khi xử lý lệnh."""
+_KEYWORD_RE = re.compile(r"(?<!\S)(START|DONE|RESET|LIST)(?!\S)", re.IGNORECASE)
+_AMOUNT_RE = re.compile(r"(?<!\S)\+(\d+)(?!\S)")
+
+
+def find_command(text):
+    """
+    Tìm lệnh (START/DONE/RESET/LIST/+số) ở BẤT KỲ vị trí nào trong tin nhắn,
+    miễn lệnh đứng riêng thành một "từ". Lý do không cắt phần "@tag" ở đầu:
+    tên bot có thể chứa khoảng trắng (ví dụ "Bot minh thanh"), nên Zalo chèn
+    "@Bot minh thanh " vào text - cắt theo 1 từ sau "@" không đủ. Quét toàn
+    bộ câu để tìm từ khóa lệnh là cách chắc chắn, không cần biết tên bot.
+    Trả về (loại_lệnh, giá_trị):
+      ("START"/"DONE"/"RESET"/"LIST", None)
+      ("AMOUNT", số_nguyên)
+      (None, None) nếu không tìm thấy lệnh hợp lệ.
+    """
     if not text:
-        return text
-    return re.sub(r"^(@\S+\s*)+", "", text.strip()).strip()
+        return None, None
+
+    m = _KEYWORD_RE.search(text)
+    if m:
+        return m.group(1).upper(), None
+
+    m = _AMOUNT_RE.search(text)
+    if m:
+        return "AMOUNT", int(m.group(1))
+
+    return None, None
 
 
+# ============================================================
+# WEBHOOK
+# ============================================================
 @app.route("/webhook", methods=["POST"])
 def webhook():
+    # Xác thực bằng secret token nếu đã cấu hình (header do Zalo gửi kèm)
     if WEBHOOK_SECRET:
         received = request.headers.get("X-Bot-Api-Secret-Token", "")
         if received != WEBHOOK_SECRET:
@@ -171,23 +221,23 @@ def webhook():
             return jsonify({"ok": False}), 401
 
     payload = request.get_json(force=True, silent=True) or {}
-    log.info("RAW WEBHOOK PAYLOAD: %s", payload)
+    log.info("RAW WEBHOOK PAYLOAD: %s", payload)  # dùng để đối chiếu cấu trúc thật
 
     info = extract_message(payload)
     raw_text = (info["text"] or "").strip()
-    text = strip_mention(raw_text)
     chat_id = info["chat_id"]
     user_id = info["user_id"]
     user_name = info["user_name"]
 
-    if not chat_id or not text:
+    if not chat_id or not raw_text:
+        # Không phải tin nhắn văn bản (ảnh, sticker, sự kiện khác...) -> bỏ qua
         return jsonify({"ok": True})
 
     is_admin = user_id in ADMIN_USER_IDS
 
     conn = get_db()
     try:
-        handle_command(conn, chat_id, user_id, user_name, text, is_admin)
+        handle_command(conn, chat_id, user_id, user_name, raw_text, is_admin)
     finally:
         conn.close()
 
@@ -195,9 +245,13 @@ def webhook():
 
 
 def handle_command(conn, chat_id, user_id, user_name, text, is_admin):
-    upper = text.upper()
+    kind, value = find_command(text)
 
-    if upper == "START":
+    if kind is None:
+        # Không tìm thấy lệnh hợp lệ trong tin nhắn -> bot im lặng.
+        return
+
+    if kind == "START":
         if not is_admin:
             send_message(chat_id, "⚠️ Chỉ quản trị viên mới được dùng lệnh START.")
             return
@@ -205,7 +259,7 @@ def handle_command(conn, chat_id, user_id, user_name, text, is_admin):
         send_message(chat_id, "🚀 ĐÃ BẮT ĐẦU ĐỢT ĐẾM MỚI!")
         return
 
-    if upper == "DONE":
+    if kind == "DONE":
         if not is_admin:
             send_message(chat_id, "⚠️ Chỉ quản trị viên mới được dùng lệnh DONE.")
             return
@@ -218,7 +272,7 @@ def handle_command(conn, chat_id, user_id, user_name, text, is_admin):
         send_message(chat_id, format_list("🏁 ĐÃ KẾT THÚC ĐỢT ĐẾM", rows))
         return
 
-    if upper == "RESET":
+    if kind == "RESET":
         if not is_admin:
             send_message(chat_id, "⚠️ Chỉ quản trị viên mới được dùng lệnh RESET.")
             return
@@ -226,7 +280,7 @@ def handle_command(conn, chat_id, user_id, user_name, text, is_admin):
         send_message(chat_id, "🗑️ ĐÃ XÓA DỮ LIỆU ĐỢT HIỆN TẠI.")
         return
 
-    if upper == "LIST":
+    if kind == "LIST":
         current = get_current_round(conn)
         if not current:
             send_message(chat_id, "📋 Chưa có dữ liệu. Gửi START để bắt đầu.")
@@ -235,9 +289,8 @@ def handle_command(conn, chat_id, user_id, user_name, text, is_admin):
         send_message(chat_id, format_list("📋 DANH SÁCH HIỆN TẠI", rows))
         return
 
-    m = re.match(r"^\+(\d+)$", text)
-    if m:
-        amount = int(m.group(1))
+    if kind == "AMOUNT":
+        amount = value
         if amount <= 0:
             return
         current = get_current_round(conn)
@@ -254,12 +307,11 @@ def handle_command(conn, chat_id, user_id, user_name, text, is_admin):
         )
         return
 
-    # Các tin nhắn khác: bot im lặng, không phản hồi.
-
 
 def format_list(title, rows):
     if not rows:
-        return "\n".join([title, "", "(chưa có dữ liệu)"])
+        lines = [title, "", "(chưa có dữ liệu)"]
+        return "\n".join(lines)
     lines = [title, ""]
     total = 0
     for r in rows:
@@ -270,6 +322,9 @@ def format_list(title, rows):
     return "\n".join(lines)
 
 
+# ============================================================
+# HEALTH CHECK
+# ============================================================
 @app.route("/", methods=["GET"])
 def health():
     return "Zalo Job Bot is running."
